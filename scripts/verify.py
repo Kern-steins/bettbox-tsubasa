@@ -1,6 +1,7 @@
 """Check each native package before publishing it as a raw Actions artifact."""
 import hashlib
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 from zipfile import ZipFile
 
+from smoke import smoke
 from targets import ANDROID, VERSION, filenames, targets
 
 TREE = Path("Bettbox")
@@ -49,6 +51,15 @@ def check_core(core, job, arch=None):
             f"Incorrect edition in {core}: {tags}")
     require(("cmfa" in tags) == (platform == "android"), f"Incorrect Android build tags: {tags}")
     print(f"Verified {core.name}: Tsubasa 312.25, {goos}/{arch}, {job['edition']}, {job['cpu']}")
+    # Exercise the actual executable without depending on translation layers
+    # for the Intel build produced on Apple Silicon.
+    host = platform_machine()
+    if goos != "android" and host == arch:
+        smoke(core, Path("examples/profile.yaml"))
+
+
+def platform_machine():
+    return {"aarch64": "arm64", "x86_64": "amd64"}.get(platform.machine().lower(), platform.machine().lower())
 
 
 def check_apk(path, job, temp):
@@ -82,7 +93,7 @@ def check_pe(path, arch=None):
                     f"Wrong machine {machine:#x} for {path}")
 
 
-def check_windows(path, job):
+def check_windows(path, job, _temp):
     arch = job["arch"]
     bundle = TREE / "build/windows" / ("x64" if arch == "amd64" else arch) / "runner/Release"
     if path.suffix == ".exe":
@@ -105,10 +116,17 @@ def check_linux(path, job, temp):
     if path.suffix == ".deb":
         subprocess.run(["dpkg-deb", "-x", path, temp], check=True)
     elif path.suffix == ".rpm":
+        # RPM does not own /usr/bin. Read its launcher link from the
+        # manifest and extract just the two real binaries into the tempdir.
+        links = subprocess.check_output(
+            ["rpm", "-qp", "--queryformat", "[%{FILENAMES} %{FILELINKTOS}\\n]", path], text=True)
+        require("/usr/bin/Bettbox ../share/Bettbox/Bettbox" in links.splitlines(), "Broken RPM launcher")
         with tempfile.TemporaryFile() as archive:
             subprocess.run(["rpm2cpio", path], stdout=archive, check=True)
             archive.seek(0)
-            subprocess.run(["cpio", "-idm", "--no-absolute-filenames"], stdin=archive, cwd=temp, check=True)
+            subprocess.run(["cpio", "-idm", "--no-absolute-filenames",
+                            "*/share/Bettbox/Bettbox", "*/share/Bettbox/BettboxCore"],
+                           stdin=archive, cwd=temp, check=True)
     else:
         path.chmod(0o755)
         subprocess.run([path.resolve(), "--appimage-extract"], cwd=temp, check=True, stdout=subprocess.DEVNULL)
@@ -146,10 +164,7 @@ def verify():
         package = one((TREE / "dist").glob("*" + dest.suffix), name)
         require(VERSION in package.name and package.stat().st_size > 1024 * 1024, f"Invalid package {package}")
         with tempfile.TemporaryDirectory() as temp:
-            if job["platform"] == "windows":
-                check_windows(package, job)
-            else:
-                checks[job["platform"]](package, job, Path(temp))
+            checks[job["platform"]](package, job, Path(temp))
         shutil.copy2(package, dest)
         print(f"{sha256(dest)}  {dest.name}")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as result:
