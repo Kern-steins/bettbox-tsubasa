@@ -2,12 +2,36 @@ package profile
 
 import (
 	"encoding/base64"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/metacubex/mihomo/adapter"
+	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 )
+
+func TestTsubasaExampleProfile(t *testing.T) {
+	data, err := os.ReadFile("testdata/tsubasa.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, proxy := range cfg.Proxies {
+		defer proxy.Close()
+	}
+	group := cfg.Proxies["Proxy"]
+	if group == nil || group.Type() != C.Selector || !group.SupportUDP() {
+		t.Fatal("example group missing or UDP disabled")
+	}
+	selected := group.Unwrap(&C.Metadata{NetWork: C.TCP}, false)
+	if selected == nil || selected.Type() != C.Tsubasa || len(cfg.Rules) != 1 || cfg.Rules[0].Adapter() != group.Name() {
+		t.Fatal("example must route MATCH to Tsubasa via the selector")
+	}
+}
 
 func TestTsubasaImports(t *testing.T) {
 	const link = "tsubasa://a%3Ab%40c@vpn.example:15300?ip=10.9.0.8%2F24&obfs=tls#Test"

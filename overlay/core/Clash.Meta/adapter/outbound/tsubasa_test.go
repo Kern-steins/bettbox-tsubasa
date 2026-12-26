@@ -116,6 +116,11 @@ func TestTsubasaTunnel(t *testing.T) {
 			target := netip.MustParseAddrPort("10.9.0.1:18080")
 			tsubasaEchoStack(t, ctx, upstream, target)
 			opt := tsubasaOptions(wire)
+			if streams {
+				// Match the 312.25 server's default -link settings. The share
+				// URI carries obfs, but does not encode the server's FEC flag.
+				opt.Obfs, opt.FEC = "tls", false
+			}
 			var streamed atomic.Bool
 			cfg := relay.Config{PSK: tscrypto.DerivePSK(opt.Password), MaxWire: 1452, Streams: streams,
 				FEC: relay.FECConfig{Enabled: true, HARQ: true, MaxGen: 16},
@@ -172,6 +177,25 @@ func TestTsubasaTunnel(t *testing.T) {
 			}
 			if protected.Load() == 0 {
 				t.Fatal("wire socket skipped Android protection hook")
+			}
+			if streams {
+				// Several requests arriving together must share the same tunnel.
+				firstSession := p.session
+				results := make(chan error, 8)
+				for range cap(results) {
+					go func() {
+						s, err := p.connect(ctx)
+						if err == nil && s != firstSession {
+							err = errors.New("unexpected second Tsubasa session")
+						}
+						results <- err
+					}()
+				}
+				for range cap(results) {
+					if err := <-results; err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			u := &C.Metadata{NetWork: C.UDP, DstIP: target.Addr(), DstPort: target.Port()}
 			pc, err := p.ListenPacketContext(ctx, u)

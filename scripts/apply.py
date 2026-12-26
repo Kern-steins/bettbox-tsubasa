@@ -47,8 +47,10 @@ def apply(tree: Path) -> None:
             'android:label="Bettbox Tsubasa"', 2)
 
     overlay = ROOT / "overlay"
-    for src in sorted(overlay.rglob("*.go")):
-        dest = tree / src.relative_to(overlay)
+    files = {src: src.relative_to(overlay) for src in sorted(overlay.rglob("*.go"))}
+    files[ROOT / "examples/profile.yaml"] = Path("core/profile/testdata/tsubasa.yaml")
+    for src, relative in files.items():
+        dest = tree / relative
         if dest.exists() or not dest.parent.is_dir():
             raise SystemExit(f"Expected a new file in an existing directory: {dest}")
         edits[dest] = src.read_text(encoding="utf-8")
