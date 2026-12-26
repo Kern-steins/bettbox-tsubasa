@@ -2,7 +2,7 @@
 
 在 [Bettbox 1.20.7](https://github.com/appshubcc/Bettbox/tree/fcc1df4ec1de218a6ab9f0bda739e683fa289b50) 随附的 Mihomo 中加入原生 Tsubasa 出站。适用于 [tsubasa-tun 310 / 312](https://github.com/AFK-in-RL/tsubasa/blob/v1.312.25/CHANGELOG.md) 服务端，使用 UDP 外层传输。仅构建 Android ARM64。
 
-本仓库存放增量代码、测试和构建脚本。GitHub Actions 在标准 Ubuntu 运行器上下载固定版本的上游源码，完成测试、打包、签名验证和加密。电脑无需安装 Flutter、JDK、Android SDK 或 NDK。
+GitHub Actions 自动应用补丁、运行测试并生成已签名的 APK。本地无需安装 Flutter、JDK、Android SDK 或 NDK。
 
 ## 在手机上使用
 
@@ -29,9 +29,9 @@
 
 ## 使用 GitHub Actions
 
-Fork 本仓库并启用 Actions。首次构建前，在本地运行[初始化脚本](scripts/Initialize-Recipient.ps1)配置接收证书。
+Fork 本仓库并启用 Actions，选择 **Actions → Bettbox Android ARM64 → Run workflow**。
 
-在 **Actions → Bettbox Android ARM64 → Run workflow** 启动构建。完成后，在同一台电脑上运行[下载脚本](scripts/Receive-Apk.ps1)获取 APK。
+构建成功后，登录 GitHub，在该次运行的 **Artifacts** 中下载 `Bettbox-Tsubasa-arm64.apk`，直接在 ARM64 安卓设备上安装。文件保留 3 天。
 
 ## 上游项目与许可
 

@@ -14,21 +14,18 @@ jobs:
   apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
     env:
       GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
       SENTRY_BACKEND: none
       CORE_VERSION: bettbox-fcc1df4-tsubasa-312.25
       GOTOOLCHAIN: local
+      APK_PATH: dist/Bettbox-Tsubasa-arm64.apk
+      SIGNER_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
 
     steps:
-      - name: Check APK recipient certificate
-        env:
-          RECIPIENT: ${{ vars.APK_RECIPIENT }}
-        run: |
-          test -n "$RECIPIENT" || { echo "::error::Set the APK_RECIPIENT repository variable first"; exit 1; }
-          printf '%s' "$RECIPIENT" | base64 --decode > "$RUNNER_TEMP/recipient.pem"
-          openssl x509 -in "$RUNNER_TEMP/recipient.pem" -noout -checkend 0 -fingerprint -sha256
-
       - name: Check out overlay
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -85,39 +82,63 @@ jobs:
           dart run build_runner build
           dart setup.dart android --arch arm64
 
-      - name: Check APK signature, application ID, ABI and Go dependencies
+      - name: Sign ARM64 APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_SIGNING_KEYSTORE }}
+          STORE_PASS: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
         run: |
           shopt -s nullglob
           files=(Bettbox/dist/*.apk)
           test "${#files[@]}" = 1
-          apk="${files[0]}"
+          mkdir -p dist
+          if [[ -z "$KEYSTORE_B64" && -z "$STORE_PASS" && -z "$SIGNER_SHA256" ]]; then
+            echo "::notice::No signing configuration. Keeping Bettbox's temporary debug signature."
+            cp "${files[0]}" "$APK_PATH"
+            exit 0
+          fi
+          if [[ -z "$KEYSTORE_B64" || -z "$STORE_PASS" || ! "$SIGNER_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "::error::Incomplete Android signing configuration"
+            exit 1
+          fi
+          umask 077
+          store="$(mktemp "$RUNNER_TEMP/signing-XXXXXXXX")"
+          trap 'rm -f -- "$store"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$store"
+          unset KEYSTORE_B64
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks "$store" --ks-type PKCS12 --ks-key-alias bettbox-tsubasa \
+            --ks-pass env:STORE_PASS --key-pass env:STORE_PASS \
+            --v4-signing-enabled false --out "$APK_PATH" "${files[0]}"
+
+      - name: Check APK signature, application ID, ABI and Go dependencies
+        run: |
           tools="$ANDROID_HOME/build-tools/36.0.0"
-          "$tools/apksigner" verify --verbose --print-certs "$apk"
-          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          "$tools/apksigner" verify --verbose --print-certs "$APK_PATH" | tee "$RUNNER_TEMP/signature.txt"
+          if [[ -n "$SIGNER_SHA256" ]]; then
+            grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER_SHA256" "$RUNNER_TEMP/signature.txt"
+          fi
+          "$tools/aapt" dump badging "$APK_PATH" > "$RUNNER_TEMP/badging.txt"
           grep "^package: name='com.appshub.bettbox.tsubasa'" "$RUNNER_TEMP/badging.txt"
           grep "^native-code: 'arm64-v8a'" "$RUNNER_TEMP/badging.txt"
-          unzip -p "$apk" lib/arm64-v8a/libmeta.so > "$RUNNER_TEMP/libmeta.so"
+          unzip -p "$APK_PATH" lib/arm64-v8a/libmeta.so > "$RUNNER_TEMP/libmeta.so"
           go version -m "$RUNNER_TEMP/libmeta.so" > "$RUNNER_TEMP/modules"
           grep -F 'github.com/AFK-in-RL/tsubasa' "$RUNNER_TEMP/modules" | grep -F 'v1.312.25'
-          echo "APK=$apk" >> "$GITHUB_ENV"
 
-      - name: Encrypt for local use
-        run: |
-          mkdir -p dist
-          name="Bettbox-Tsubasa-arm64.apk"
-          openssl cms -encrypt -binary -aes-256-gcm -in "$APK" -outform DER \
-            -out "dist/$name.cms" -recip "$RUNNER_TEMP/recipient.pem" \
-            -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256
-          digest="$(sha256sum "$APK" | cut -d' ' -f1)"
-          printf '%s  %s\n' "$digest" "$name" | tee "dist/$name.sha256" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload only encrypted APK and checksum
+      - name: Upload installable ARM64 APK
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: Bettbox-Tsubasa-arm64
-          path: |
-            dist/*.apk.cms
-            dist/*.apk.sha256
+          path: ${{ env.APK_PATH }}
+          archive: false
           retention-days: 3
-          compression-level: 0
           if-no-files-found: error
+
+      - name: Add download link and checksum
+        env:
+          APK_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          digest="$(sha256sum "$APK_PATH" | cut -d' ' -f1)"
+          {
+            printf '### [下载 Bettbox-Tsubasa-arm64.apk](%s)\n\n' "$APK_URL"
+            printf 'SHA-256 `%s`\n' "$digest"
+          } >> "$GITHUB_STEP_SUMMARY"
