@@ -24,6 +24,11 @@ on:
         type: choice
         options: [all, normal, compatible]
         default: all
+      mac_runner:
+        description: Mac 编译机（排队过久可切换，不影响目标架构）
+        type: choice
+        options: [macos-26-intel, macos-26]
+        default: macos-26-intel
   workflow_call:
     inputs:
       platform:
@@ -38,6 +43,9 @@ on:
       cpu:
         type: string
         default: normal
+      mac_runner:
+        type: string
+        default: macos-26-intel
     secrets:
       ANDROID_SIGNING_KEYSTORE:
         required: false
@@ -66,7 +74,10 @@ jobs:
           ARCH: ${{ inputs.arch }}
           EDITION: ${{ inputs.edition }}
           CPU: ${{ inputs.cpu }}
-        run: python3 scripts/targets.py --platform "$PLATFORM" --arch "$ARCH" --edition "$EDITION" --cpu "$CPU"
+          MAC_RUNNER: ${{ inputs.mac_runner }}
+        run: |
+          python3 scripts/targets.py --platform "$PLATFORM" --arch "$ARCH" \
+            --edition "$EDITION" --cpu "$CPU" --mac-runner "$MAC_RUNNER"
 
   build:
     needs: plan

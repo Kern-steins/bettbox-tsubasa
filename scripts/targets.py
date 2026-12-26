@@ -8,7 +8,9 @@ ANDROID = {"arm64": "arm64-v8a", "arm": "armeabi-v7a", "amd64": "x86_64", "unive
 RUNNERS = {
     "windows": {"amd64": "windows-2022", "arm64": "windows-11-arm"},
     "linux": {"amd64": "ubuntu-22.04", "arm64": "ubuntu-24.04-arm"},
-    "macos": {"arm64": "macos-26", "amd64": "macos-26"},
+    # Xcode can package both targets on either host. Keep the runner
+    # selectable in case the hosted Apple Silicon queue is saturated.
+    "macos": {"arm64": "macos-26-intel", "amd64": "macos-26-intel"},
     "android": dict.fromkeys(ANDROID, "ubuntu-24.04"),
 }
 
@@ -47,8 +49,12 @@ def plan():
     parser.add_argument("--arch", default="all", choices=["all", *ANDROID])
     parser.add_argument("--edition", default="all", choices=["all", "lite", "standard"])
     parser.add_argument("--cpu", default="all", choices=["all", "normal", "compatible"])
+    parser.add_argument("--mac-runner", choices=["macos-26-intel", "macos-26"], default="macos-26-intel")
     args = parser.parse_args()
-    jobs = list(targets(**vars(args)))
+    jobs = list(targets(args.platform, args.arch, args.edition, args.cpu))
+    for job in jobs:
+        if job["platform"] == "macos":
+            job["os"] = args.mac_runner
     if not jobs:
         parser.error("No matching build. Compatible is x64 Windows/Linux only. arm and universal are Android only.")
     names = [name for job in jobs for name in filenames(**job)]
