@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"regexp"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 )
 
 func tsubasaSocket(t *testing.T) *net.UDPConn {
@@ -136,7 +139,7 @@ func TestTsubasaTunnel(t *testing.T) {
 			cfg := relay.Config{PSK: tscrypto.DerivePSK(opt.Password), MaxWire: 1452, Streams: streams,
 				FEC: relay.FECConfig{Enabled: true, HARQ: true, MaxGen: 16},
 				Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					if network != "tcp" || addr != "echo.invalid:18080" {
+					if network != "tcp" || (addr != "echo.invalid:18080" && addr != "second.invalid:18080") {
 						return nil, errors.New("unexpected destination")
 					}
 					streamed.Store(true)
@@ -177,7 +180,11 @@ func TestTsubasaTunnel(t *testing.T) {
 			m := &C.Metadata{NetWork: C.TCP, DstIP: target.Addr(), DstPort: target.Port()}
 			if streams {
 				m.Host, m.DstIP = "echo.invalid", netip.Addr{}
+				defer log.SetLevel(log.Level())
+				log.SetLevel(log.DEBUG)
 			}
+			events := log.Subscribe()
+			defer log.UnSubscribe(events)
 			first, end := context.WithCancel(ctx)
 			conn, err := p.DialContext(first, m)
 			end()
@@ -200,9 +207,48 @@ func TestTsubasaTunnel(t *testing.T) {
 			if streams && finder.calls.Load() == 0 {
 				t.Fatal("desktop wire socket skipped Mihomo TUN interface lookup")
 			}
+			// Diagnostics must contain only durations and mode, never a host,
+			// node name, credentials or data from the stream.
+			mode := "ip"
 			if streams {
-				// Several requests arriving together must share the same tunnel.
+				mode = "streams"
+			}
+			ready := regexp.MustCompile(`^\[Tsubasa\] session ready in [0-9]+ms \(handshake=[0-9]+ms TCP=` + mode + `\)$`)
+			reply := regexp.MustCompile(`^\[Tsubasa\] TCP=streams dial=[0-9]+ms first-reply=[0-9]+ms$`)
+			for needReady, needReply := true, streams; needReady || needReply; {
+				select {
+				case event := <-events:
+					switch {
+					case ready.MatchString(event.Payload):
+						needReady = false
+					case reply.MatchString(event.Payload):
+						needReply = false
+					case strings.HasPrefix(event.Payload, "[Tsubasa]"):
+						t.Fatal("unexpected Tsubasa event format")
+					}
+				case <-ctx.Done():
+					t.Fatal("missing Tsubasa timing")
+				}
+			}
+			if streams {
+				// A different domain must open another stream on the same tunnel.
 				firstSession := p.session
+				second := *m
+				second.Host = "second.invalid"
+				next, err := p.DialContext(ctx, &second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer next.Close()
+				_ = next.SetDeadline(time.Now().Add(5 * time.Second))
+				if _, err = next.Write([]byte("next")); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = io.ReadFull(next, b); err != nil || string(b) != "next" || p.session != firstSession {
+					t.Fatalf("second domain failed to reuse the tunnel: %v", err)
+				}
+				_ = next.Close()
+				// Several requests arriving together must share the same tunnel.
 				results := make(chan error, 8)
 				for range cap(results) {
 					go func() {

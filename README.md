@@ -39,11 +39,17 @@ Android 应用 ID 为 `com.appshub.bettbox.tsubasa`，可和官方版共存。�
 
 支持外层 UDP 直连。Android 使用 VPN 套接字保护，桌面端跟随 Mihomo 全局出口网卡和 Linux 路由标记。暂未接入 fake-TCP、`via`、`also`、`dialer-proxy` 或节点级网卡和路由标记。服务端应为 `tsubasa-tun`，300/301 和仅做 UDP 端口转发的 `tsubasa-server` 不适用。
 
+## 排查网页首次访问慢
+
+1. 在 **工具箱 → 规则匹配** 输入一个新域名，查看 DNS 解析耗时、触发解析的规则和最终出站。
+2. 临时把 **日志等级** 调到 `Info`，重新连接并搜索 `[Tsubasa]`。`session ready` 仅在建立新隧道时出现，`handshake` 是其中的握手时间。`TCP=streams` 表示 TCP 走原生流，`TCP=ip` 表示走隧道内 TCP。
+3. 需要进一步排查时选 `Debug`。`destination lookup` 记录适配器内的目标解析，`dial` 记录打开连接的时间，`first-reply` 记录首个写入到首次收到数据的时间。HTTPS 的首次回包通常属于 TLS 握手。排查后恢复原日志等级。其他模块的日志可能包含访问域名或节点信息，请勿直接公开完整日志。
+
 ## 使用 GitHub Actions
 
 Fork 本仓库并启用 Actions，在 **Actions → Bettbox Tsubasa → Run workflow** 中选择系统、架构、功能版本和 CPU 版本。全部选 `all` 可一次构建 34 个文件。只需要安卓 ARM64 轻量版时，可直接运行 **Bettbox Android ARM64**。
 
-构建成功后登录 GitHub，从运行摘要或 **Artifacts** 直接下载安装包。文件和 `sha256sums.txt` 保留 3 天。本地无需安装编译工具。
+构建成功后登录 GitHub，从运行摘要或 **Artifacts** 直接下载安装包。文件和 `sha256sums.txt` 保留 3 天。本地无需安装编译工具。Mac 任务排队过久时可以切换编译机，目标架构仍由 `arch` 决定。
 
 ## 上游项目与许可
 

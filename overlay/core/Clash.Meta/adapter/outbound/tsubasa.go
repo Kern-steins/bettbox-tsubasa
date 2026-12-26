@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tscrypto "github.com/AFK-in-RL/tsubasa/crypto"
@@ -16,6 +17,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/log"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -171,6 +173,7 @@ func (t *Tsubasa) connect(ctx context.Context) (*tsubasaSession, error) {
 	if t.session != nil {
 		return t.session, nil
 	}
+	begin := time.Now()
 	server, err := resolveUDPAddr(start, "udp", t.addr, t.serverPrefer)
 	if err != nil {
 		return nil, fmt.Errorf("tsubasa: resolve server: %w", err)
@@ -197,6 +200,7 @@ func (t *Tsubasa) connect(ctx context.Context) (*tsubasaSession, error) {
 	run, end := context.WithCancel(t.ctx)
 	s := &tsubasaSession{stack: stack, client: client, cancel: end}
 	detach := context.AfterFunc(start, end)
+	handshake := time.Now()
 	err = client.Start(run)
 	if !detach() || err != nil || run.Err() != nil {
 		s.close()
@@ -208,6 +212,12 @@ func (t *Tsubasa) connect(ctx context.Context) (*tsubasaSession, error) {
 		return nil, fmt.Errorf("tsubasa: handshake: %w", err)
 	}
 	t.session = s
+	mode := "ip"
+	if t.streams && client.StreamsAvailable() {
+		mode = "streams"
+	}
+	log.Infoln("[Tsubasa] session ready in %dms (handshake=%dms TCP=%s)",
+		time.Since(begin).Milliseconds(), time.Since(handshake).Milliseconds(), mode)
 	return s, nil
 }
 
@@ -237,6 +247,47 @@ func (t *Tsubasa) CloseIdle() { t.idle.closeIdle() }
 // DNS dials must be resolved up front even if stream negotiation falls back to IP.
 func (t *Tsubasa) IsL3Protocol(*C.Metadata) bool { return true }
 
+// Trace only in debug mode. Opening a stream returns before the exit has
+// connected to the target. The first reply includes that work and whatever
+// the application sends first (typically a TLS ClientHello).
+type tsubasaTraceConn struct {
+	net.Conn
+	mode      string
+	opened    time.Time
+	dial      time.Duration
+	firstSend atomic.Int64
+	reported  atomic.Bool
+}
+
+func (c *tsubasaTraceConn) Write(p []byte) (int, error) {
+	if len(p) > 0 && c.firstSend.Load() == 0 {
+		c.firstSend.CompareAndSwap(0, time.Since(c.opened).Nanoseconds()+1)
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *tsubasaTraceConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.reported.CompareAndSwap(false, true) {
+		if sent := c.firstSend.Load(); sent > 0 {
+			wait := time.Since(c.opened) - time.Duration(sent-1)
+			log.Debugln("[Tsubasa] TCP=%s dial=%dms first-reply=%dms", c.mode,
+				c.dial.Milliseconds(), wait.Milliseconds())
+		}
+	}
+	return n, err
+}
+
+func (t *Tsubasa) ResolveUDP(ctx context.Context, m *C.Metadata) error {
+	if m.Resolved() || log.Level() != log.DEBUG {
+		return t.Base.ResolveUDP(ctx, m)
+	}
+	start := time.Now()
+	err := t.Base.ResolveUDP(ctx, m)
+	log.Debugln("[Tsubasa] destination lookup=%dms ok=%t", time.Since(start).Milliseconds(), err == nil)
+	return err
+}
+
 func (t *Tsubasa) DialContext(ctx context.Context, m *C.Metadata) (_ C.Conn, err error) {
 	t.idle.acquire()
 	defer func() {
@@ -244,21 +295,35 @@ func (t *Tsubasa) DialContext(ctx context.Context, m *C.Metadata) (_ C.Conn, err
 			t.idle.release()
 		}
 	}()
+	start := time.Now()
 	s, err := t.connect(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var conn net.Conn
+	mode := "ip"
 	if t.streams && s.client.StreamsAvailable() {
 		conn, err = s.client.OpenStream(m.RemoteAddress())
-	} else {
+		if err == nil {
+			mode = "streams"
+		} else if !errors.Is(err, relay.ErrNoStreams) {
+			return nil, err
+		}
+	}
+	// A session can change between checking its capabilities and OpenStream.
+	// Match Yamabiko's fallback only when no stream was opened.
+	if mode == "ip" {
 		dst := *m
-		if err = t.Base.ResolveUDP(ctx, &dst); err == nil {
+		if err = t.ResolveUDP(ctx, &dst); err == nil {
 			conn, err = s.stack.DialTCP(ctx, "tcp", netip.AddrPort{}, dst.AddrPort())
 		}
 	}
 	if err != nil {
 		return nil, err
+	}
+	if log.Level() == log.DEBUG {
+		now := time.Now()
+		conn = &tsubasaTraceConn{Conn: conn, mode: mode, opened: now, dial: now.Sub(start)}
 	}
 	return NewConn(t.idle.trackConn(conn), t), nil
 }
