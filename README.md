@@ -6,12 +6,13 @@ GitHub Actions 自动应用补丁、运行测试并生成已签名的 APK。本�
 
 ## 在手机上使用
 
-安装后打开 **Bettbox Tsubasa**，使用以下一种方式导入。
+安装后打开 **Bettbox Tsubasa**，选择一种方式添加节点。
 
 - 把服务端生成的直连 UDP `tsubasa://` 链接粘贴到节点导入页面，也可以导入 Base64 编码的节点列表。
+- 保留原订阅时，下载 [JavaScript 覆写模板](examples/tsubasa-override.js)，在本地填写 `link` 或节点参数。通过 **覆写脚本 → ＋ → 通过文件导入** 保存，再从右上角的设置为订阅选择脚本。已有覆写脚本时，按模板末尾的注释合并。
 - 下载 [示例配置](examples/profile.yaml) 到私人目录，修改 `server`、`port`、`password` 和 `tun-addr`，用本地文件导入。不要把修改后的配置、订阅或截图提交到公开仓库。
 
-选择 `Proxy → Tsubasa`，打开 VPN，先测试节点延迟，再测试正常浏览和 UDP 应用。不要同时启动另一个 VPN。Android 应用 ID 是 `com.appshub.bettbox.tsubasa`，可以和官方版共存。请用本仓库重新构建更新，应用内的上游更新不含此补丁。
+使用示例配置时选择 `Proxy → Tsubasa`，使用覆写模板时在手选组中选择 `Tsubasa-01`。打开 VPN 后可测试节点延迟。Android 应用 ID 是 `com.appshub.bettbox.tsubasa`，可以和官方版共存。请用本仓库重新构建更新，应用内的上游更新不含此补丁。
 
 | 参数 | 行为 |
 | --- | --- |
