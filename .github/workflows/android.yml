@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: android-arm64
@@ -12,133 +13,12 @@ concurrency:
 
 jobs:
   apk:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 75
-    defaults:
-      run:
-        shell: bash
-    env:
-      GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
-      SENTRY_BACKEND: none
-      CORE_VERSION: bettbox-fcc1df4-tsubasa-312.25
-      GOTOOLCHAIN: local
-      APK_PATH: dist/Bettbox-Tsubasa-arm64.apk
-      SIGNER_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
-
-    steps:
-      - name: Check out overlay
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Check out Bettbox 1.20.7
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: appshubcc/Bettbox
-          ref: fcc1df4ec1de218a6ab9f0bda739e683fa289b50
-          path: Bettbox
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version: '1.27.5'
-          cache: false
-
-      - name: Apply patch and test protocol and node imports
-        run: |
-          python3 scripts/apply.py Bettbox
-          cd Bettbox/core
-          go mod tidy
-          go mod verify
-          go test -count=1 -timeout=90s -v -run '^TestTsubasa' \
-            -tags=no_easytier,no_tailscale,no_zerotier,no_fake_tcp,no_naive,with_low_memory,cmfa \
-            github.com/metacubex/mihomo/adapter/outbound github.com/metacubex/mihomo/common/convert core/profile
-
-      - name: Set up Java
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - name: Prepare Android SDK, NDK and Rust targets
-        run: |
-          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          "$sdkmanager" --install 'platforms;android-36' 'build-tools;36.0.0' 'cmake;3.22.1' 'ndk;28.2.13676358'
-          echo "ANDROID_NDK=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@835556bdbcaad4a6dc140fd68af2662b10a53df4 # v2
-        with:
-          channel: stable
-          flutter-version-file: Bettbox/.fvmrc
-          cache: false
-
-      - name: Build APK with Bettbox
-        working-directory: Bettbox
-        run: |
-          flutter pub get
-          dart run build_runner build
-          dart setup.dart android --arch arm64
-
-      - name: Sign ARM64 APK
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_SIGNING_KEYSTORE }}
-          STORE_PASS: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
-        run: |
-          shopt -s nullglob
-          files=(Bettbox/dist/*.apk)
-          test "${#files[@]}" = 1
-          mkdir -p dist
-          if [[ -z "$KEYSTORE_B64" && -z "$STORE_PASS" && -z "$SIGNER_SHA256" ]]; then
-            echo "::notice::No signing configuration. Keeping Bettbox's temporary debug signature."
-            cp "${files[0]}" "$APK_PATH"
-            exit 0
-          fi
-          if [[ -z "$KEYSTORE_B64" || -z "$STORE_PASS" || ! "$SIGNER_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
-            echo "::error::Incomplete Android signing configuration"
-            exit 1
-          fi
-          umask 077
-          store="$(mktemp "$RUNNER_TEMP/signing-XXXXXXXX")"
-          trap 'rm -f -- "$store"' EXIT
-          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$store"
-          unset KEYSTORE_B64
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
-            --ks "$store" --ks-type PKCS12 --ks-key-alias bettbox-tsubasa \
-            --ks-pass env:STORE_PASS --key-pass env:STORE_PASS \
-            --v4-signing-enabled false --out "$APK_PATH" "${files[0]}"
-
-      - name: Check APK signature, application ID, ABI and Go dependencies
-        run: |
-          tools="$ANDROID_HOME/build-tools/36.0.0"
-          "$tools/apksigner" verify --verbose --print-certs "$APK_PATH" | tee "$RUNNER_TEMP/signature.txt"
-          if [[ -n "$SIGNER_SHA256" ]]; then
-            grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER_SHA256" "$RUNNER_TEMP/signature.txt"
-          fi
-          "$tools/aapt" dump badging "$APK_PATH" > "$RUNNER_TEMP/badging.txt"
-          grep "^package: name='com.appshub.bettbox.tsubasa'" "$RUNNER_TEMP/badging.txt"
-          grep "^native-code: 'arm64-v8a'" "$RUNNER_TEMP/badging.txt"
-          unzip -p "$APK_PATH" lib/arm64-v8a/libmeta.so > "$RUNNER_TEMP/libmeta.so"
-          go version -m "$RUNNER_TEMP/libmeta.so" > "$RUNNER_TEMP/modules"
-          grep -F 'github.com/AFK-in-RL/tsubasa' "$RUNNER_TEMP/modules" | grep -F 'v1.312.25'
-
-      - name: Upload installable ARM64 APK
-        id: upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          path: ${{ env.APK_PATH }}
-          archive: false
-          retention-days: 3
-          if-no-files-found: error
-
-      - name: Add download link and checksum
-        env:
-          APK_URL: ${{ steps.upload.outputs.artifact-url }}
-        run: |
-          digest="$(sha256sum "$APK_PATH" | cut -d' ' -f1)"
-          {
-            printf '### [下载 Bettbox-Tsubasa-arm64.apk](%s)\n\n' "$APK_URL"
-            printf 'SHA-256 `%s`\n' "$digest"
-          } >> "$GITHUB_STEP_SUMMARY"
+    uses: ./.github/workflows/build.yml
+    with:
+      platform: android
+      arch: arm64
+      edition: lite
+      cpu: normal
+    secrets:
+      ANDROID_SIGNING_KEYSTORE: ${{ secrets.ANDROID_SIGNING_KEYSTORE }}
+      ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}

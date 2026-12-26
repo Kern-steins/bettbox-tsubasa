@@ -103,6 +103,17 @@ func tsubasaEchoStack(t *testing.T, ctx context.Context, upstream *net.UDPConn, 
 	}()
 }
 
+type tsubasaTestFinder struct {
+	calls atomic.Int32
+}
+
+func (f *tsubasaTestFinder) FindInterfaceName(dest netip.Addr) string {
+	if dest == netip.MustParseAddr("127.0.0.1") {
+		f.calls.Add(1)
+	}
+	return ""
+}
+
 func TestTsubasaTunnel(t *testing.T) {
 	for _, streams := range []bool{false, true} {
 		name := "packet"
@@ -145,9 +156,17 @@ func TestTsubasaTunnel(t *testing.T) {
 			}()
 			var protected atomic.Int32
 			hook := dialer.DefaultSocketHook
-			dialer.DefaultSocketHook = func(network, addr string, c syscall.RawConn) error {
-				protected.Add(1)
-				return nil
+			finder := &tsubasaTestFinder{}
+			oldFinder := dialer.DefaultInterfaceFinder.Swap(finder)
+			defer dialer.DefaultInterfaceFinder.Store(oldFinder)
+			oldInterface := dialer.DefaultInterface.Swap("")
+			defer dialer.DefaultInterface.Store(oldInterface)
+			dialer.DefaultSocketHook = nil
+			if !streams {
+				dialer.DefaultSocketHook = func(network, addr string, c syscall.RawConn) error {
+					protected.Add(1)
+					return nil
+				}
 			}
 			defer func() { dialer.DefaultSocketHook = hook }()
 			p, err := NewTsubasa(opt)
@@ -175,8 +194,11 @@ func TestTsubasaTunnel(t *testing.T) {
 			if _, err := io.ReadFull(conn, b); err != nil || string(b) != "test" || streamed.Load() != streams {
 				t.Fatalf("TCP reply=%q streamed=%v err=%v", b, streamed.Load(), err)
 			}
-			if protected.Load() == 0 {
-				t.Fatal("wire socket skipped Android protection hook")
+			if !streams && (protected.Load() == 0 || finder.calls.Load() != 0) {
+				t.Fatal("Android socket protection must take precedence over interface lookup")
+			}
+			if streams && finder.calls.Load() == 0 {
+				t.Fatal("desktop wire socket skipped Mihomo TUN interface lookup")
 			}
 			if streams {
 				// Several requests arriving together must share the same tunnel.

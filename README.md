@@ -1,18 +1,29 @@
 # Bettbox Tsubasa
 
-在 [Bettbox 1.20.7](https://github.com/appshubcc/Bettbox/tree/fcc1df4ec1de218a6ab9f0bda739e683fa289b50) 随附的 Mihomo 中加入原生 Tsubasa 出站。适用于 [tsubasa-tun 310 / 312](https://github.com/AFK-in-RL/tsubasa/blob/v1.312.25/CHANGELOG.md) 服务端，使用 UDP 外层传输。仅构建 Android ARM64。
+在 [Bettbox 1.20.7](https://github.com/appshubcc/Bettbox/tree/fcc1df4ec1de218a6ab9f0bda739e683fa289b50) 随附的 Mihomo 中加入原生 Tsubasa 出站。适用于 [tsubasa-tun 310 / 312](https://github.com/AFK-in-RL/tsubasa/blob/v1.312.25/CHANGELOG.md) 服务端，使用 UDP 外层传输。
 
-GitHub Actions 自动应用补丁、运行测试并生成已签名的 APK。本地无需安装 Flutter、JDK、Android SDK 或 NDK。
+## 选择安装包
 
-## 在手机上使用
+| 系统 | 设备 | 文件 |
+| --- | --- | --- |
+| Android | 64 位 ARM 手机和平板、32 位 ARM、x86_64 | `arm64-v8a.apk`、`armeabi-v7a.apk`、`x86_64.apk`，不确定时选 `universal.apk` |
+| Windows | Intel / AMD 64 位、ARM64 | `amd64` 或 `arm64` 的 `setup.exe`，x64 轻量版另有 `portable.zip` |
+| macOS | Apple 芯片、Intel | `arm64.dmg` 或 `amd64.dmg` |
+| Linux | x86_64、ARM64 | x86_64 提供 DEB、RPM、AppImage，ARM64 提供 DEB |
 
-安装后打开 **Bettbox Tsubasa**，选择一种方式添加节点。
+所有版本都支持 Tsubasa。日常使用可选轻量版（文件名不带 `standard`），需要 gVisor、Tailscale 等功能时选 `standard`。Windows 和 Linux 的 x64 默认内核使用 GOAMD64 v3，老处理器或不确定时选 `compatible`（v1）。
+
+Android 应用 ID 为 `com.appshub.bettbox.tsubasa`，可和官方版共存。桌面版沿用上游安装标识和服务名，安装前请退出原版并备份配置。Windows 包未做发布者签名，macOS 包未经 Apple 公证。更新请使用本仓库的构建。
+
+## 添加节点
+
+打开应用后任选一种方式。
 
 - 把服务端生成的直连 UDP `tsubasa://` 链接粘贴到节点导入页面，也可以导入 Base64 编码的节点列表。
 - 保留原订阅时，下载 [JavaScript 覆写模板](examples/tsubasa-override.js)，在本地填写 `link` 或节点参数。通过 **覆写脚本 → ＋ → 通过文件导入** 保存，再从右上角的设置为订阅选择脚本。已有覆写脚本时，按模板末尾的注释合并。
 - 下载 [示例配置](examples/profile.yaml) 到私人目录，修改 `server`、`port`、`password` 和 `tun-addr`，用本地文件导入。不要把修改后的配置、订阅或截图提交到公开仓库。
 
-使用示例配置时选择 `Proxy → Tsubasa`，使用覆写模板时在手选组中选择 `Tsubasa-01`。打开 VPN 后可测试节点延迟。Android 应用 ID 是 `com.appshub.bettbox.tsubasa`，可以和官方版共存。请用本仓库重新构建更新，应用内的上游更新不含此补丁。
+使用示例配置时选择 `Proxy → Tsubasa`，使用覆写模板时在手选组中选择 `Tsubasa-01`。启动代理后可测试节点延迟。
 
 | 参数 | 行为 |
 | --- | --- |
@@ -26,13 +37,13 @@ GitHub Actions 自动应用补丁、运行测试并生成已签名的 APK。本�
 
 用 `-multi` 共享子网时，若分享链接只含 IPv4 网段，导入时会在网段内随机选一个地址，无法判断其他设备是否已占用。多设备建议按设备分配固定地址，使用 `-peers` 时按服务端授权填写。
 
-支持外层 UDP 直连。暂未接入 fake-TCP、`via`、`also`、`dialer-proxy`、自定义接口或路由标记。服务端应为 `tsubasa-tun`，300/301 和仅做 UDP 端口转发的 `tsubasa-server` 不适用。
+支持外层 UDP 直连。Android 使用 VPN 套接字保护，桌面端跟随 Mihomo 全局出口网卡和 Linux 路由标记。暂未接入 fake-TCP、`via`、`also`、`dialer-proxy` 或节点级网卡和路由标记。服务端应为 `tsubasa-tun`，300/301 和仅做 UDP 端口转发的 `tsubasa-server` 不适用。
 
 ## 使用 GitHub Actions
 
-Fork 本仓库并启用 Actions，选择 **Actions → Bettbox Android ARM64 → Run workflow**。
+Fork 本仓库并启用 Actions，在 **Actions → Bettbox Tsubasa → Run workflow** 中选择系统、架构、功能版本和 CPU 版本。全部选 `all` 可一次构建 34 个文件。只需要安卓 ARM64 轻量版时，可直接运行 **Bettbox Android ARM64**。
 
-构建成功后，登录 GitHub，在该次运行的 **Artifacts** 中下载 `Bettbox-Tsubasa-arm64.apk`，直接在 ARM64 安卓设备上安装。文件保留 3 天。
+构建成功后登录 GitHub，从运行摘要或 **Artifacts** 直接下载安装包。文件和 `sha256sums.txt` 保留 3 天。本地无需安装编译工具。
 
 ## 上游项目与许可
 

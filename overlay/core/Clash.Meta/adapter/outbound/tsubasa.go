@@ -177,8 +177,10 @@ func (t *Tsubasa) connect(ctx context.Context) (*tsubasaSession, error) {
 	}
 	cfg := t.cfg
 	cfg.PSK = t.key()
-	// On Android this calls Bettbox's VpnService.protect for every wire socket.
-	cfg.Control = dialer.DefaultSocketHook
+	// Mihomo's ICMPControl is a generic RawConn callback for sockets made
+	// outside its dialer. It uses Android's protect hook, or re-evaluates
+	// the desktop TUN interface and Linux routing mark on every UDP dial.
+	cfg.Control = dialer.ICMPControl(server.AddrPort().Addr().Unmap())
 	if err := start.Err(); err != nil {
 		return nil, err
 	}

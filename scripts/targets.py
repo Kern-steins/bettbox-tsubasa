@@ -1,0 +1,67 @@
+"""Keep runtime, build flags and downloadable filenames in one place."""
+import argparse
+import json
+import os
+
+VERSION = "1.20.7"
+ANDROID = {"arm64": "arm64-v8a", "arm": "armeabi-v7a", "amd64": "x86_64", "universal": "universal"}
+RUNNERS = {
+    "windows": {"amd64": "windows-2022", "arm64": "windows-11-arm"},
+    "linux": {"amd64": "ubuntu-22.04", "arm64": "ubuntu-24.04-arm"},
+    "macos": {"arm64": "macos-26", "amd64": "macos-26"},
+    "android": dict.fromkeys(ANDROID, "ubuntu-24.04"),
+}
+
+
+def targets(platform="all", arch="all", edition="all", cpu="all"):
+    for system, arches in RUNNERS.items():
+        for machine, runner in arches.items():
+            compatibility = system in ("linux", "windows") and machine == "amd64"
+            for flavor in ("lite", "standard"):
+                for build in (("normal", "compatible") if compatibility else ("normal",)):
+                    selected = (platform, arch, edition, cpu)
+                    actual = (system, machine, flavor, build)
+                    if all(f in ("all", a) for f, a in zip(selected, actual)):
+                        yield dict(platform=system, arch=machine, edition=flavor, cpu=build, os=runner)
+
+
+def filenames(platform, arch, edition, cpu, **_):
+    stem = f"Bettbox-Tsubasa-{VERSION}-{platform}"
+    standard = "-standard" if edition == "standard" else ""
+    if platform == "android":
+        return [f"{stem}{standard}-{ANDROID[arch]}.apk"]
+    stem += f"-{arch}" + ("-compatible" if cpu == "compatible" else "") + standard
+    if platform == "windows":
+        files = [stem + "-setup.exe"]
+        if arch == "amd64" and not standard:
+            files.append(stem + "-portable.zip")
+        return files
+    if platform == "macos":
+        return [stem + ".dmg"]
+    return [stem + ext for ext in ((".deb", ".rpm", ".AppImage") if arch == "amd64" else (".deb",))]
+
+
+def plan():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--platform", default="all", choices=["all", *RUNNERS])
+    parser.add_argument("--arch", default="all", choices=["all", *ANDROID])
+    parser.add_argument("--edition", default="all", choices=["all", "lite", "standard"])
+    parser.add_argument("--cpu", default="all", choices=["all", "normal", "compatible"])
+    args = parser.parse_args()
+    jobs = list(targets(**vars(args)))
+    if not jobs:
+        parser.error("No matching build. Compatible is x64 Windows/Linux only. arm and universal are Android only.")
+    names = [name for job in jobs for name in filenames(**job)]
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate package name")
+    print(f"Building {len(names)} packages in {len(jobs)} jobs")
+    for name in names:
+        print(name)
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("matrix=" + json.dumps({"include": jobs}, separators=(",", ":")), file=output)
+            print("files=" + json.dumps(names), file=output)
+
+
+if __name__ == "__main__":
+    plan()

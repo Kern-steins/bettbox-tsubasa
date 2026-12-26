@@ -1,6 +1,8 @@
 """Apply the small, version-specific changes to a clean Bettbox checkout."""
 from pathlib import Path
 import argparse
+import os
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +47,16 @@ def apply(tree: Path) -> None:
             'applicationId = "com.appshub.bettbox.tsubasa"')
     replace("android/app/src/main/AndroidManifest.xml", 'android:label="Bettbox"',
             'android:label="Bettbox Tsubasa"', 2)
+
+    # Do not send the fork's users to builds without the Tsubasa adapter.
+    repo = os.environ.get("GITHUB_REPOSITORY", "Kern-steins/bettbox-tsubasa")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise SystemExit("Invalid GitHub repository")
+    replace("lib/common/constant.dart", "const repository = 'appshubcc/Bettbox';",
+            f"const repository = '{repo}';")
+    installer = "windows/packaging/exe/make_config.yaml"
+    replace(installer, "publisher: appshub.cc", "publisher: Bettbox Tsubasa")
+    replace(installer, "https://github.com/appshubcc/Bettbox", f"https://github.com/{repo}")
 
     overlay = ROOT / "overlay"
     files = {src: src.relative_to(overlay) for src in sorted(overlay.rglob("*.go"))}
