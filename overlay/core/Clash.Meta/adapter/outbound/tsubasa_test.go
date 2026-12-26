@@ -1,0 +1,228 @@
+package outbound
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	tscrypto "github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/relay"
+	"github.com/metacubex/mihomo/component/dialer"
+	C "github.com/metacubex/mihomo/constant"
+)
+
+func tsubasaSocket(t *testing.T) *net.UDPConn {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func tsubasaOptions(c *net.UDPConn) TsubasaOption {
+	return TsubasaOption{Name: "Test", Server: "127.0.0.1", Port: c.LocalAddr().(*net.UDPAddr).Port,
+		Password: "local-integration-test-only", TunAddr: "10.9.0.2/24", UDP: true, Streams: true, FEC: true}
+}
+
+// Route the server's decrypted IP packets through a second userspace stack.
+// Nothing here needs root, a host TUN, a public server or real credentials.
+func tsubasaEchoStack(t *testing.T, ctx context.Context, upstream *net.UDPConn, target netip.AddrPort) {
+	t.Helper()
+	stack, err := newIPStack(IPStackOption{Mode: ipStackMips}, []netip.Prefix{netip.PrefixFrom(target.Addr(), 24)}, 1380)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stack.Close() })
+	tcp, err := stack.ListenTCP(ctx, "tcp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcp.Close() })
+	udp, err := stack.ListenUDP(ctx, "udp", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udp.Close() })
+	go func() {
+		conn, err := tcp.Accept()
+		if err == nil {
+			defer conn.Close()
+			_, _ = io.Copy(conn, conn)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := udp.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if _, err := udp.WriteTo(buf[:n], addr); err != nil {
+				return
+			}
+		}
+	}()
+	var peer atomic.Pointer[net.UDPAddr]
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, from, err := upstream.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			peer.Store(from)
+			if _, err := stack.Write([][]byte{buf[:n]}, 0); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		packets := tsubasaPackets{ipStack: stack, buf: make([]byte, 65536)}
+		for {
+			pkt, err := packets.ReadPacket()
+			if err != nil {
+				return
+			}
+			if to := peer.Load(); to != nil {
+				if _, err := upstream.WriteToUDP(pkt, to); err != nil {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func TestTsubasaTunnel(t *testing.T) {
+	for _, streams := range []bool{false, true} {
+		name := "packet"
+		if streams {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			wire, upstream := tsubasaSocket(t), tsubasaSocket(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			target := netip.MustParseAddrPort("10.9.0.1:18080")
+			tsubasaEchoStack(t, ctx, upstream, target)
+			opt := tsubasaOptions(wire)
+			var streamed atomic.Bool
+			cfg := relay.Config{PSK: tscrypto.DerivePSK(opt.Password), MaxWire: 1452, Streams: streams,
+				FEC: relay.FECConfig{Enabled: true, HARQ: true, MaxGen: 16},
+				Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if network != "tcp" || addr != "echo.invalid:18080" {
+						return nil, errors.New("unexpected destination")
+					}
+					streamed.Store(true)
+					client, server := net.Pipe()
+					go func() { defer server.Close(); _, _ = io.Copy(server, server) }()
+					return client, nil
+				},
+			}
+			srv := relay.NewServer(wire, upstream.LocalAddr().(*net.UDPAddr), cfg)
+			done := make(chan error, 1)
+			go func() { done <- srv.Run(ctx) }()
+			defer func() {
+				cancel()
+				if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+					t.Errorf("server: %v", err)
+				}
+			}()
+			var protected atomic.Int32
+			hook := dialer.DefaultSocketHook
+			dialer.DefaultSocketHook = func(network, addr string, c syscall.RawConn) error {
+				protected.Add(1)
+				return nil
+			}
+			defer func() { dialer.DefaultSocketHook = hook }()
+			p, err := NewTsubasa(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+			m := &C.Metadata{NetWork: C.TCP, DstIP: target.Addr(), DstPort: target.Port()}
+			if streams {
+				m.Host, m.DstIP = "echo.invalid", netip.Addr{}
+			}
+			first, end := context.WithCancel(ctx)
+			conn, err := p.DialContext(first, m)
+			end()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			p.CloseIdle() // must not close active sockets
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := conn.Write([]byte("test")); err != nil {
+				t.Fatal(err)
+			}
+			b := make([]byte, 4)
+			if _, err := io.ReadFull(conn, b); err != nil || string(b) != "test" || streamed.Load() != streams {
+				t.Fatalf("TCP reply=%q streamed=%v err=%v", b, streamed.Load(), err)
+			}
+			if protected.Load() == 0 {
+				t.Fatal("wire socket skipped Android protection hook")
+			}
+			u := &C.Metadata{NetWork: C.UDP, DstIP: target.Addr(), DstPort: target.Port()}
+			pc, err := p.ListenPacketContext(ctx, u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pc.Close()
+			_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := pc.WriteTo([]byte("ping"), u.UDPAddr()); err != nil {
+				t.Fatal(err)
+			}
+			n, addr, err := pc.ReadFrom(b)
+			if err != nil || n != 4 || string(b) != "ping" || addr.String() != target.String() {
+				t.Fatalf("UDP reply=%q from=%v err=%v", b, addr, err)
+			}
+			_ = conn.Close()
+			_ = pc.Close()
+			p.CloseIdle()
+			if p.session != nil {
+				t.Fatal("session not released")
+			}
+			_ = p.Close()
+			if _, err := p.DialContext(ctx, m); err == nil {
+				t.Fatal("closed proxy reopened")
+			}
+		})
+	}
+}
+
+func TestTsubasaCancelAndValidate(t *testing.T) {
+	o := tsubasaOptions(tsubasaSocket(t))
+	p, err := NewTsubasa(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p.connect(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+	for _, modify := range []func(*TsubasaOption){
+		func(o *TsubasaOption) { o.Port = 65536 }, func(o *TsubasaOption) { o.Password = "" },
+		func(o *TsubasaOption) { o.TunAddr = "10.9.0.0/24" }, func(o *TsubasaOption) { o.Paths = -1 },
+		func(o *TsubasaOption) { o.DialerProxy = "other" }, func(o *TsubasaOption) { o.Look = "quic" },
+		func(o *TsubasaOption) { o.Transport = "faketcp" }, func(o *TsubasaOption) { o.TunMTU = -1 },
+	} {
+		bad := o
+		modify(&bad)
+		if _, err := NewTsubasa(bad); err == nil {
+			t.Error("accepted invalid config")
+		}
+	}
+}

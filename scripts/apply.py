@@ -1,0 +1,66 @@
+"""Apply the small, version-specific changes to a clean Bettbox checkout."""
+from pathlib import Path
+import argparse
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+MIHOMO = "core/Clash.Meta"
+MODULE = "github.com/AFK-in-RL/tsubasa"
+VERSION = "v1.312.25"
+
+
+def apply(tree: Path) -> None:
+    edits = {}
+
+    def replace(name, before, after, count=1):
+        path = tree / name
+        text = edits.get(path)
+        if text is None:
+            text = path.read_text(encoding="utf-8")
+        if text.count(before) != count:
+            raise SystemExit(f"Unexpected source in {name}: expected {count} x {before!r}")
+        edits[path] = text.replace(before, after)
+
+    types = f"{MIHOMO}/constant/adapters.go"
+    replace(types, "\n\tGostRelay\n)", "\n\tGostRelay\n\tTsubasa\n)")
+    replace(types, '\tcase GostRelay:', '\tcase Tsubasa:\n\t\treturn "Tsubasa"\n\tcase GostRelay:')
+    replace(f"{MIHOMO}/adapter/parser.go", '\tcase "wireguard":', '''\tcase "tsubasa", "tsubasa-tun":
+\t\ttsubasaOption := &outbound.TsubasaOption{BasicOption: basicOption, UDP: true, Streams: true}
+\t\tif err = decoder.Decode(mapping, tsubasaOption); err == nil {
+\t\t\tproxy, err = outbound.NewTsubasa(*tsubasaOption)
+\t\t}
+\tcase "wireguard":''')
+    replace(f"{MIHOMO}/common/convert/converter.go", '\t\tcase "wireguard", "wg":', '''\t\tcase "tsubasa":
+\t\t\tif proxy, ok := parseTsubasaShareLine(line, names); ok {
+\t\t\t\tproxies = append(proxies, proxy)
+\t\t\t}
+
+\t\tcase "wireguard", "wg":''')
+    replace("core/profile/nodes_import.go", "|wireguard|wg|", "|tsubasa|wireguard|wg|")
+    replace("core/profile/nodes_import.go", '"wireguard", "wg",', '"tsubasa", "wireguard", "wg",')
+    replace("lib/views/profiles/edit_node.dart", "  'wireguard',",
+            "  'tsubasa',\n  'tsubasa-tun',\n  'wireguard',")
+    # Keep the Java/Kotlin namespace and JNI class names intact.
+    replace("android/app/build.gradle.kts", 'applicationId = "com.appshub.bettbox"',
+            'applicationId = "com.appshub.bettbox.tsubasa"')
+    replace("android/app/src/main/AndroidManifest.xml", 'android:label="Bettbox"',
+            'android:label="Bettbox Tsubasa"', 2)
+
+    overlay = ROOT / "overlay"
+    for src in sorted(overlay.rglob("*.go")):
+        dest = tree / src.relative_to(overlay)
+        if dest.exists() or not dest.parent.is_dir():
+            raise SystemExit(f"Expected a new file in an existing directory: {dest}")
+        edits[dest] = src.read_text(encoding="utf-8")
+
+    for path, content in edits.items():
+        path.write_text(content, encoding="utf-8", newline="\n")
+    for module in (tree / MIHOMO, tree / "core"):
+        subprocess.run(["go", "mod", "edit", "-go=1.27.5", f"-require={MODULE}@{VERSION}"],
+                       cwd=module, check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tree", type=Path, help="Clean checkout of appshubcc/Bettbox")
+    apply(parser.parse_args().tree.resolve())

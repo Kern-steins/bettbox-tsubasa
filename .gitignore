@@ -1,0 +1,13 @@
+/.work/
+/.local/
+/Bettbox/
+/dist/
+*.apk
+*.p12
+*.pem
+*.jks
+*.key
+*.cms
+*.keystore
+*.env
+__pycache__/

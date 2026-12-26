@@ -1,0 +1,21 @@
+# Import a private copy after filling in your own server details.
+mode: rule
+proxies:
+  - name: Tsubasa
+    type: tsubasa
+    server: vpn.example
+    port: 15300
+    password: "REPLACE_WITH_YOUR_OWN_PASSWORD"
+    tun-addr: "10.9.0.2/24"
+    udp: true
+    streams: true
+    fec: true
+    paths: 1
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - Tsubasa
+      - DIRECT
+rules:
+  - MATCH,Proxy
