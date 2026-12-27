@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from targets import ANDROID_ID, VERSION
+from targets import ANDROID_ID, LEGACY_ANDROID_CODE, VERSION
 
 
 def api(path):
@@ -22,7 +22,9 @@ def inputs(run_id):
             or run["event"] != "workflow_dispatch"):
         raise ValueError("Only manually triggered builds of this repo's main branch are accepted")
     data = json.loads(subprocess.check_output(api(f"runs/{run_id}/artifacts?per_page=100")))
-    return [a for a in data["artifacts"] if not a["expired"]]
+    if not re.fullmatch(r"[0-9a-f]{40}", run["head_sha"]):
+        raise ValueError("Expected a build commit")
+    return run["head_sha"], [a for a in data["artifacts"] if not a["expired"]]
 
 
 def fetch(artifacts, flavor, dest, mobile=False):
@@ -56,15 +58,20 @@ if __name__ == "__main__":
     if not re.fullmatch(r"[0-9a-f]{64}", os.environ["SIGNER"]):
         raise ValueError("Configure the Android signing fingerprint")
     Path("apks").mkdir(exist_ok=True)
-    new = inputs(os.environ["BUILD_ID"])
+    commit, new = inputs(os.environ["BUILD_ID"])
     codes = {fetch(new, flavor, flavor) for flavor in
              ("x86_64", "standard-x86_64", "universal", "standard-universal")}
     if len(codes) != 1:
         raise ValueError("Inconsistent version codes")
     code = codes.pop()
     if previous := os.getenv("PREVIOUS_ID"):
-        if fetch(inputs(previous), "x86_64", "previous") >= code:
+        _, old = inputs(previous)
+        if fetch(old, "x86_64", "previous") >= code:
             raise ValueError("Version code must increase for an upgrade")
     if parallel := os.getenv("PARALLEL_ID"):
-        if fetch(inputs(parallel), "universal", "parallel", True) != code:
+        mobile_commit, mobile = inputs(parallel)
+        if mobile_commit != commit or fetch(mobile, "universal", "parallel", True) != code:
             raise ValueError("The parallel package should come from the same revision")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        print(f"commit={commit}", file=output)
+        print(f"revision={code - LEGACY_ANDROID_CODE}", file=output)

@@ -47,3 +47,15 @@ for flavor in "${variants[@]}"; do
   echo "- $flavor · $app_uid · 已安装并进入前台" >> "$GITHUB_STEP_SUMMARY"
   adb -e shell am force-stop "$app"
 done
+
+# Exercise a separate test binary compiled from the same revision as the APK.
+# Only the synthetic loopback server is reachable in this offline emulator.
+if [[ -f apks/tsubasa.test ]]; then
+  adb -e push apks/tsubasa.test /data/local/tmp/tsubasa.test
+  adb -e shell 'cd /data/local/tmp && chmod 700 tsubasa.test &&
+    TMPDIR=/data/local/tmp ./tsubasa.test -test.v -test.timeout=150s -test.run "^TestTsubasa"' |
+    tr -d '\r' | tee "$RUNNER_TEMP/tsubasa-tests.log"
+  grep -Fx PASS "$RUNNER_TEMP/tsubasa-tests.log"
+  grep -F -- '--- PASS: TestTsubasaTunnel ' "$RUNNER_TEMP/tsubasa-tests.log"
+  echo '- Android 原生 Tsubasa 回环测试通过' >> "$GITHUB_STEP_SUMMARY"
+fi
