@@ -1,5 +1,5 @@
 name: Bettbox Tsubasa
-run-name: "Bettbox · ${{ inputs.platform }} / ${{ inputs.arch }} / ${{ inputs.edition }} / ${{ inputs.cpu }}"
+run-name: "Bettbox · ${{ inputs.platform }} / ${{ inputs.arch }} / ${{ inputs.edition }} / ${{ inputs.cpu }} / ${{ inputs.android_app }}"
 
 on:
   workflow_dispatch:
@@ -24,6 +24,11 @@ on:
         type: choice
         options: [all, normal, compatible]
         default: all
+      android_app:
+        description: 安卓安装方式（update 原包升级，parallel 独立共存）
+        type: choice
+        options: [update, parallel]
+        default: update
       mac_runner:
         description: Mac 编译机（排队过久可切换，不影响目标架构）
         type: choice
@@ -43,6 +48,9 @@ on:
       cpu:
         type: string
         default: normal
+      android_app:
+        type: string
+        default: update
       mac_runner:
         type: string
         default: macos-26-intel
@@ -63,10 +71,15 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       files: ${{ steps.plan.outputs.files }}
+      revision: ${{ steps.revision.outputs.revision }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Set Android revision for this commit
+        id: revision
+        run: echo "revision=$(git rev-list --first-parent --count HEAD)" >> "$GITHUB_OUTPUT"
       - name: Select build targets
         id: plan
         env:
@@ -75,6 +88,8 @@ jobs:
           EDITION: ${{ inputs.edition }}
           CPU: ${{ inputs.cpu }}
           MAC_RUNNER: ${{ inputs.mac_runner }}
+          ANDROID_REVISION: ${{ steps.revision.outputs.revision }}
+          ANDROID_APP: ${{ inputs.android_app }}
         run: |
           python3 scripts/targets.py --platform "$PLATFORM" --arch "$ARCH" \
             --edition "$EDITION" --cpu "$CPU" --mac-runner "$MAC_RUNNER"
@@ -100,6 +115,8 @@ jobs:
       CORE_VERSION: bettbox-fcc1df4-tsubasa-312.25
       GOTOOLCHAIN: local
       SIGNER_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+      ANDROID_REVISION: ${{ needs.plan.outputs.revision }}
+      ANDROID_APP: ${{ inputs.android_app }}
 
     steps:
       - name: Enable long paths on Windows
@@ -143,7 +160,7 @@ jobs:
           fi
           if [[ "$PLATFORM" == android ]]; then tags+=,cmfa; fi
           CGO_ENABLED=0 go test -count=1 -timeout=150s -v -run '^TestTsubasa' -tags="$tags" \
-            github.com/metacubex/mihomo/adapter/outbound github.com/metacubex/mihomo/common/convert core/profile
+            github.com/metacubex/mihomo/adapter/outbound github.com/metacubex/mihomo/common/convert core/profile core
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

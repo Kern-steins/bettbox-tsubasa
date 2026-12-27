@@ -9,6 +9,7 @@ proxies:
     tun-addr: "10.9.0.2/24"
     udp: true
     streams: true
+    preconnect: false
     fec: true
     paths: 1
 proxy-groups:

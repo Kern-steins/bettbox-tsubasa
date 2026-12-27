@@ -7,6 +7,14 @@ on:
         description: 全平台或全架构 Android 构建的运行编号
         type: string
         required: true
+      previous_id:
+        description: 可选，旧版同签名的构建编号，用于验证跨版本升级
+        type: string
+        default: ''
+      parallel_id:
+        description: 可选，同一版 parallel 通用包的构建编号，用于验证独立安装
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -25,34 +33,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_ID: ${{ inputs.run_id }}
+          PREVIOUS_ID: ${{ inputs.previous_id }}
+          PARALLEL_ID: ${{ inputs.parallel_id }}
           SIGNER: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$BUILD_ID" =~ ^[0-9]+$ && "$SIGNER" =~ ^[0-9a-f]{64}$ ]] || {
-            echo "::error::Enter a numeric run ID and configure the Android signing fingerprint"
-            exit 1
-          }
-          api="repos/$GITHUB_REPOSITORY/actions"
-          gh api "$api/runs/$BUILD_ID" | jq -e --arg repo "$GITHUB_REPOSITORY" '
-            .head_repository.full_name == $repo and .head_branch == "main" and
-            .path == ".github/workflows/build.yml" and .event == "workflow_dispatch"'
-          gh api "$api/runs/$BUILD_ID/artifacts?per_page=100" > "$RUNNER_TEMP/packages.json"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'build-tools;36.0.0'
-          mkdir -p apks
-          version="$(python3 -c 'from scripts.targets import VERSION; print(VERSION)')"
-          for flavor in x86_64 standard-x86_64 universal standard-universal; do
-            name="Bettbox-Tsubasa-$version-android-$flavor.apk"
-            info="$(jq -er --arg name "$name" '.artifacts[] | select(.name == $name and (.expired | not)) |
-              [.id, .digest] | @tsv' "$RUNNER_TEMP/packages.json")"
-            read -r id digest <<< "$info"
-            [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            file="apks/$flavor.apk"
-            gh api "$api/artifacts/$id/zip" > "$file"
-            printf '%s  %s\n' "${digest#sha256:}" "$file" | sha256sum -c -
-            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$file" |
-              grep -Fx "Signer #1 certificate SHA-256 digest: $SIGNER"
-          done
+          python3 scripts/fetch-apks.py
 
       - name: Allow the hosted runner to access hardware acceleration
         run: |
@@ -61,7 +49,7 @@ jobs:
             sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           fi
 
-      - name: Install, upgrade in place and start all four variants on Android 15
+      - name: Install, upgrade and start on Android 15
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 35

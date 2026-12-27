@@ -11,7 +11,7 @@ import tempfile
 from zipfile import ZipFile
 
 from smoke import smoke
-from targets import ANDROID, VERSION, filenames, targets
+from targets import ANDROID, VERSION, android_build, filenames, targets
 
 TREE = Path("Bettbox")
 WINDOWS_EXES = ("Bettbox.exe", "BettboxCore.exe", "BettboxHelperService.exe")
@@ -69,7 +69,11 @@ def check_apk(path, job, temp):
     if signer:
         require(f"Signer #1 certificate SHA-256 digest: {signer}" in cert.splitlines(), "Unexpected APK signer")
     badging = subprocess.check_output([tools / "aapt", "dump", "badging", path], text=True)
-    require("package: name='com.appshub.bettbox.tsubasa'" in badging, "Unexpected Android application ID")
+    code, package, label = android_build()
+    require(f"package: name='{package}'" in badging, "Unexpected Android application ID")
+    require(f"versionCode='{code}'" in badging, "Unexpected Android versionCode")
+    require(f"application-label:'{label}'" in badging, "Unexpected Android launcher label")
+    print(f"Verified package {package} versionCode={code}")
     abis = {abi: arch for arch, abi in ANDROID.items() if arch != "universal"
             and job["arch"] in (arch, "universal")}
     with ZipFile(path) as archive:

@@ -2,8 +2,12 @@
 import argparse
 import json
 import os
+from pathlib import Path
+import subprocess
 
 VERSION = "1.20.7"
+LEGACY_ANDROID_CODE = 2026122401
+ANDROID_ID = "com.appshub.bettbox.tsubasa"
 ANDROID = {"arm64": "arm64-v8a", "arm": "armeabi-v7a", "amd64": "x86_64", "universal": "universal"}
 RUNNERS = {
     "windows": {"amd64": "windows-2022", "arm64": "windows-11-arm"},
@@ -13,6 +17,23 @@ RUNNERS = {
     "macos": {"arm64": "macos-26-intel", "amd64": "macos-26-intel"},
     "android": dict.fromkeys(ANDROID, "ubuntu-24.04"),
 }
+
+
+def android_build():
+    """One version per source revision across ABIs and workflow entry points."""
+    app = os.environ.get("ANDROID_APP", "update")
+    if app not in ("update", "parallel"):
+        raise ValueError("Invalid Android app variant")
+    rev = os.environ.get("ANDROID_REVISION")
+    if not rev:
+        rev = subprocess.check_output(["git", "rev-list", "--first-parent", "--count", "HEAD"],
+                                      cwd=Path(__file__).resolve().parents[1], text=True).strip()
+    code = LEGACY_ANDROID_CODE + int(rev)
+    if not LEGACY_ANDROID_CODE < code <= 2100000000:
+        raise ValueError("Invalid Android version code")
+    parallel = app == "parallel"
+    return (code, ANDROID_ID + (".mobile" if parallel else ""),
+            "Bettbox Tsubasa Mobile" if parallel else "Bettbox Tsubasa")
 
 
 def targets(platform="all", arch="all", edition="all", cpu="all"):
@@ -31,7 +52,9 @@ def filenames(platform, arch, edition, cpu, **_):
     stem = f"Bettbox-Tsubasa-{VERSION}-{platform}"
     standard = "-standard" if edition == "standard" else ""
     if platform == "android":
-        return [f"{stem}{standard}-{ANDROID[arch]}.apk"]
+        code, package, _ = android_build()
+        install = "-mobile" if package != ANDROID_ID else ""
+        return [f"{stem}{install}-r{code - LEGACY_ANDROID_CODE}{standard}-{ANDROID[arch]}.apk"]
     stem += f"-{arch}" + ("-compatible" if cpu == "compatible" else "") + standard
     if platform == "windows":
         files = [stem + "-setup.exe"]

@@ -11,6 +11,7 @@ const TSUBASA_NODES = [
     password: "",
     "tun-addr": "", // 手机的隧道地址，如 10.9.0.2/24。留空优先用链接中的 ip。
     streams: true,  // 服务端没有开启 -streams 时会自动使用隧道内 TCP。
+    preconnect: false, // Android 可设为 true，在 VPN 就绪后预连接当前选择的节点。
     fec: true,      // 按服务端的 -fec 设置修改。
     udp: true,
     paths: 1,

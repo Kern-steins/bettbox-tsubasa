@@ -5,6 +5,8 @@ import os
 import re
 import subprocess
 
+from targets import android_build, LEGACY_ANDROID_CODE, VERSION as APP_VERSION
+
 ROOT = Path(__file__).resolve().parents[1]
 MIHOMO = "core/Clash.Meta"
 MODULE = "github.com/AFK-in-RL/tsubasa"
@@ -40,13 +42,38 @@ def apply(tree: Path) -> None:
 \t\tcase "wireguard", "wg":''')
     replace("core/profile/nodes_import.go", "|wireguard|wg|", "|tsubasa|wireguard|wg|")
     replace("core/profile/nodes_import.go", '"wireguard", "wg",', '"tsubasa", "wireguard", "wg",')
+    # Android may warm only the selected, explicitly enabled node, and only
+    # after startTUN has installed the socket protection callback.
+    android = "core/lib_android.go"
+    replace(android, "\thandler := tunHandler.Swap(nil)",
+            "\tmobileTsubasa.setVPN(false)\n\thandler := tunHandler.Swap(nil)")
+    replace(android, "\t\toverlay.ActivateAuto()\n\t}\n\treturn true",
+            "\t\toverlay.ActivateAuto()\n\t\tmobileTsubasa.setVPN(true)\n\t}\n\treturn true")
+    replace(android, "\tcloseIdleOutbounds(tunnel.Proxies(), tunnel.Providers())\n\tresolver.ResetConnection()\n}",
+            "\tcloseIdleOutbounds(tunnel.Proxies(), tunnel.Providers())\n\tresolver.ResetConnection()\n"
+            "\tmobileTsubasa.update(\"\", true)\n}")
+    replace("core/common.go", "\t\ttunnel.SetMode(general.Mode)",
+            '\t\ttunnel.SetMode(general.Mode)\n\t\tmobileTsubasa.update("", false)')
+    replace("core/common.go", "\tpatchSelectGroup(selectedMap)",
+            '\tpatchSelectGroup(selectedMap)\n\tmobileTsubasa.update("", false)')
+    replace("core/hub.go", "\t\tnoteSmartGroup(groupName)",
+            "\t\tnoteSmartGroup(groupName)\n\t\tmobileTsubasa.update(groupName, false)")
+    for action in ("enterSuspend", "enterDozeSuspend"):
+        replace("core/hub.go", f"func {action}() {{", f"func {action}() {{\n\tmobileTsubasa.suspend(true)")
+    replace("core/hub.go", "\t\tcurrentSuspendMode = 0\n\t\ttoolbox.SuspendTrafficStats(false)",
+            "\t\tcurrentSuspendMode = 0\n\t\tmobileTsubasa.suspend(false)\n\t\ttoolbox.SuspendTrafficStats(false)")
     replace("lib/views/profiles/edit_node.dart", "  'wireguard',",
             "  'tsubasa',\n  'tsubasa-tun',\n  'wireguard',")
     # Keep the Java/Kotlin namespace and JNI class names intact.
+    code, package, label = android_build()
     replace("android/app/build.gradle.kts", 'applicationId = "com.appshub.bettbox"',
-            'applicationId = "com.appshub.bettbox.tsubasa"')
+            f'applicationId = "{package}"')
     replace("android/app/src/main/AndroidManifest.xml", 'android:label="Bettbox"',
-            'android:label="Bettbox Tsubasa"', 2)
+            f'android:label="{label}"', 2)
+    if os.environ.get("PLATFORM", "android") == "android":
+        replace("pubspec.yaml", f"version: {APP_VERSION}+{LEGACY_ANDROID_CODE}",
+                f"version: {APP_VERSION}+{code}")
+        print(f"Android {package} {APP_VERSION}+{code}")
 
     # Do not send the fork's users to builds without the Tsubasa adapter.
     repo = os.environ.get("GITHUB_REPOSITORY", "Kern-steins/bettbox-tsubasa")

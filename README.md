@@ -13,7 +13,9 @@
 
 所有版本都支持 Tsubasa。日常使用可选轻量版（文件名不带 `standard`），需要 gVisor、Tailscale 等功能时选 `standard`。Windows 和 Linux 的 x64 默认内核使用 GOAMD64 v3，老处理器或不确定时选 `compatible`（v1）。
 
-Android 应用 ID 为 `com.appshub.bettbox.tsubasa`，可和官方版共存。桌面版沿用上游安装标识和服务名，安装前请退出原版并备份配置。Windows 包未做发布者签名，macOS 包未经 Apple 公证。更新请使用本仓库的构建。
+Android 优先使用同签名的普通包覆盖升级（`com.appshub.bettbox.tsubasa`）。如果系统提示与现有应用冲突，请保留原应用并备份配置。文件名含 `mobile` 的独立包（`com.appshub.bettbox.tsubasa.mobile`）可与普通包共存，需单独导入配置。两者都可与官方版共存，使用时只启动一个 VPN。
+
+桌面版沿用上游安装标识和服务名，安装前请退出原版并备份配置。Windows 包未做发布者签名，macOS 包未经 Apple 公证。更新请使用本仓库的构建。
 
 ## 添加节点
 
@@ -30,6 +32,7 @@ Android 应用 ID 为 `com.appshub.bettbox.tsubasa`，可和官方版共存。�
 | `type` | `tsubasa` 和 `tsubasa-tun` 进入同一个适配器 |
 | `tun-addr` | 客户端隧道内 IPv4 CIDR，默认 `10.9.0.2/24`。可再用逗号追加 IPv6 CIDR。不要与服务端或其他客户端重复 |
 | `streams` | 默认启用。服务端支持 `-streams` 时 TCP 使用原生流，否则使用隧道内 TCP。设为 `false` 可强制走 IP 层 |
+| `preconnect` | 默认关闭。设为 `true` 后，Android VPN 就绪时可预连接全局或 MATCH 对应的手选节点，也会跟随手动切换。不会遍历订阅或自动测速组。搭配 `streams` 和 `look: quic` 时可让空闲会话休眠，最多保留 5 分钟 |
 | `udp` | 默认启用。UDP 走隧道内 IP，服务端访问外网时需要配置好网关、转发和回程路由 |
 | `fec` | 默认关闭。示例开启了 FEC，请按服务端设置调整。官方分享链接不携带此开关 |
 | `paths`、`tun-mtu` | 默认一条路径，隧道内 MTU 默认 1380 |
@@ -41,6 +44,8 @@ Android 应用 ID 为 `com.appshub.bettbox.tsubasa`，可和官方版共存。�
 
 ## 排查网页首次访问慢
 
+预连接会提前与服务端握手，单客户端服务请避免多台设备同时启用。预连接不会修改订阅规则、DNS 或浏览器使用的 HTTP 协议。持续浏览时仅新域名慢，可先检查以下计时。
+
 1. 在 **工具箱 → 规则匹配** 输入一个新域名，查看 DNS 解析耗时、触发解析的规则和最终出站。
 2. 临时把 **日志等级** 调到 `Info`，重新连接并搜索 `[Tsubasa]`。`session ready` 仅在建立新隧道时出现，`handshake` 是其中的握手时间。`TCP=streams` 表示 TCP 走原生流，`TCP=ip` 表示走隧道内 TCP。
 3. 需要进一步排查时选 `Debug`。`destination lookup` 记录适配器内的目标解析，`dial` 记录打开连接的时间，`first-reply` 记录首个写入到首次收到数据的时间。HTTPS 的首次回包通常属于 TLS 握手。排查后恢复原日志等级。其他模块的日志可能包含访问域名或节点信息，请勿直接公开完整日志。
@@ -48,6 +53,8 @@ Android 应用 ID 为 `com.appshub.bettbox.tsubasa`，可和官方版共存。�
 ## 使用 GitHub Actions
 
 Fork 本仓库并启用 Actions，在 **Actions → Bettbox Tsubasa → Run workflow** 中选择系统、架构、功能版本和 CPU 版本。全部选 `all` 可一次构建 34 个文件。只需要安卓 ARM64 轻量版时，可直接运行 **Bettbox Android ARM64**。
+
+Android 安装方式默认 `update`，独立包选 `parallel`。文件名中的 `rN` 对应提交沿第一父链的数量，Android 的 `versionCode` 为 `2026122401 + N`。同一提交不同架构和功能版的版本号一致。升级须沿用原签名并保持提交历史连续。
 
 构建成功后登录 GitHub，从运行摘要或 **Artifacts** 直接下载安装包。文件和 `sha256sums.txt` 保留 3 天。本地无需安装编译工具。Mac 任务排队过久时可以切换编译机，目标架构仍由 `arch` 决定。
 

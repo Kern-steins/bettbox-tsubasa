@@ -18,6 +18,9 @@ import (
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+	"github.com/metacubex/sing/common"
+	"github.com/metacubex/sing/common/bufio"
+	"github.com/metacubex/sing/common/network"
 )
 
 func tsubasaSocket(t *testing.T) *net.UDPConn {
@@ -91,7 +94,8 @@ func tsubasaEchoStack(t *testing.T, ctx context.Context, upstream *net.UDPConn, 
 		}
 	}()
 	go func() {
-		packets := tsubasaPackets{ipStack: stack, buf: make([]byte, 65536)}
+		packets := tsubasaPackets{stack: stack, buf: make([]byte, 65536), ready: make(chan struct{})}
+		close(packets.ready)
 		for {
 			pkt, err := packets.ReadPacket()
 			if err != nil {
@@ -233,6 +237,29 @@ func TestTsubasaTunnel(t *testing.T) {
 			if streams {
 				// A different domain must open another stream on the same tunnel.
 				firstSession := p.session
+				select {
+				case <-firstSession.packets.ready:
+					t.Fatal("native stream started the fallback stack")
+				default:
+				}
+				if _, ok := common.Cast[network.WriteCloser](conn); !ok {
+					t.Fatal("debug tracing lost CloseWrite")
+				}
+				waiter, ok := bufio.CreateReadWaiter(conn)
+				if !ok || waiter.InitializeReadWaiter(network.ReadWaitOptions{MTU: 4096, FrontHeadroom: 4, RearHeadroom: 4}) {
+					t.Fatal("stream did not provide a read waiter")
+				}
+				if _, err := conn.Write([]byte("a")); err != nil {
+					t.Fatal(err)
+				}
+				buf, err := waiter.WaitReadBuffer()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(buf.Bytes()) != "a" || buf.Start() < 4 || buf.FreeLen() < 4 {
+					t.Fatal("invalid stream buffer or headroom")
+				}
+				buf.Release()
 				second := *m
 				second.Host = "second.invalid"
 				next, err := p.DialContext(ctx, &second)
@@ -271,6 +298,12 @@ func TestTsubasaTunnel(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer pc.Close()
+			_ = pc.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
+			if _, _, err := pc.ReadFrom(b); err == nil {
+				t.Fatal("missing UDP deadline")
+			} else if timeout, ok := err.(net.Error); !ok || !timeout.Timeout() {
+				t.Fatalf("not a UDP timeout: %v", err)
+			}
 			_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
 			if _, err := pc.WriteTo([]byte("ping"), u.UDPAddr()); err != nil {
 				t.Fatal(err)

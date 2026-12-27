@@ -13,32 +13,33 @@ import (
 	"time"
 
 	tscrypto "github.com/AFK-in-RL/tsubasa/crypto"
+	"github.com/AFK-in-RL/tsubasa/ferry"
 	"github.com/AFK-in-RL/tsubasa/netcfg"
 	"github.com/AFK-in-RL/tsubasa/relay"
 	"github.com/metacubex/mihomo/component/dialer"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
-	"golang.org/x/sync/semaphore"
 )
 
 type TsubasaOption struct {
 	BasicOption
-	Name      string `proxy:"name"`
-	Server    string `proxy:"server"`
-	Port      int    `proxy:"port"`
-	Password  string `proxy:"password"`
-	TunAddr   string `proxy:"tun-addr,omitempty"`
-	TunMTU    int    `proxy:"tun-mtu,omitempty"`
-	Transport string `proxy:"transport,omitempty"`
-	UDP       bool   `proxy:"udp,omitempty"`
-	Streams   bool   `proxy:"streams,omitempty"`
-	FEC       bool   `proxy:"fec,omitempty"`
-	Paths     int    `proxy:"paths,omitempty"`
-	Obfs      string `proxy:"obfs,omitempty"`
-	Look      string `proxy:"look,omitempty"`
-	SNI       string `proxy:"sni,omitempty"`
-	Via       string `proxy:"via,omitempty"`
-	Also      string `proxy:"also,omitempty"`
+	Name       string `proxy:"name"`
+	Server     string `proxy:"server"`
+	Port       int    `proxy:"port"`
+	Password   string `proxy:"password"`
+	TunAddr    string `proxy:"tun-addr,omitempty"`
+	TunMTU     int    `proxy:"tun-mtu,omitempty"`
+	Transport  string `proxy:"transport,omitempty"`
+	UDP        bool   `proxy:"udp,omitempty"`
+	Streams    bool   `proxy:"streams,omitempty"`
+	Preconnect bool   `proxy:"preconnect,omitempty"`
+	FEC        bool   `proxy:"fec,omitempty"`
+	Paths      int    `proxy:"paths,omitempty"`
+	Obfs       string `proxy:"obfs,omitempty"`
+	Look       string `proxy:"look,omitempty"`
+	SNI        string `proxy:"sni,omitempty"`
+	Via        string `proxy:"via,omitempty"`
+	Also       string `proxy:"also,omitempty"`
 }
 
 type Tsubasa struct {
@@ -51,15 +52,27 @@ type Tsubasa struct {
 	key          func() []byte
 	ctx          context.Context
 	cancel       context.CancelFunc
-	gate         *semaphore.Weighted
+	preconnect   bool
+	mu           sync.Mutex
+	opening      *tsubasaOpening
 	session      *tsubasaSession
 	idle         *idleCloser
 }
 
 type tsubasaSession struct {
-	stack  ipStack
-	client *relay.Client
-	cancel context.CancelFunc
+	packets *tsubasaPackets
+	client  *relay.Client
+	cancel  context.CancelFunc
+}
+
+// A cancelled speculative browser request must not interrupt the handshake
+// another request (or an explicit warm-up) is still waiting for.
+type tsubasaOpening struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	session *tsubasaSession
+	err     error
 }
 
 func NewTsubasa(o TsubasaOption) (*Tsubasa, error) {
@@ -90,8 +103,9 @@ func NewTsubasa(o TsubasaOption) (*Tsubasa, error) {
 	}
 	cfg := relay.Config{
 		Transport: "udp", MaxWire: 1452, Paths: o.Paths, Reorder: true,
-		FEC:  relay.FECConfig{Enabled: o.FEC, MaxGen: 16, ResidualTarget: 0.001, HARQ: true},
-		Look: o.Look, LookName: o.SNI, Calibrate: true,
+		Rests: o.Streams && o.Look == "quic",
+		FEC:   relay.FECConfig{Enabled: o.FEC, MaxGen: 16, ResidualTarget: 0.001, HARQ: true},
+		Look:  o.Look, LookName: o.SNI, Calibrate: true,
 	}
 	cfg.Calib.DiscoverMTU = true
 	switch o.Obfs {
@@ -123,25 +137,74 @@ func NewTsubasa(o TsubasaOption) (*Tsubasa, error) {
 		Base: NewBase(BaseOption{Name: o.Name, Addr: net.JoinHostPort(o.Server, strconv.Itoa(o.Port)),
 			Type: C.Tsubasa, ProviderName: o.ProviderName, UDP: o.UDP, Prefer: prefer}),
 		cfg: cfg, local: local, serverPrefer: o.IPVersion, mtu: uint32(o.TunMTU), streams: o.Streams,
-		gate: semaphore.NewWeighted(1),
+		preconnect: o.Preconnect,
 	}
 	password := o.Password
 	t.key = sync.OnceValue(func() []byte { return tscrypto.DerivePSK(password) })
 	t.ctx, t.cancel = context.WithCancel(context.Background())
-	t.idle = newIdleCloser(quicIdleTimeout, t.disconnect)
+	idle := quicIdleTimeout
+	if o.Preconnect && cfg.Rests {
+		// Allow a resting QUIC session to outlive a short gap in browsing.
+		// Explicit suspend, network change and CloseIdle still take priority.
+		idle = 5 * time.Minute
+	}
+	t.idle = newIdleCloser(idle, t.disconnect)
 	return t, nil
 }
 
-// A single reader in relay consumes packets emitted by Mihomo's userspace IP
-// stack. No second Android VpnService or privileged TUN device is needed.
+// Native streams never need a userspace IP stack. Publish one only on the
+// first UDP socket or IP fallback. The relay reader sleeps until then.
 type tsubasaPackets struct {
-	ipStack
-	buf []byte
+	once  sync.Once
+	stop  sync.Once
+	ready chan struct{}
+	local []netip.Prefix
+	mtu   uint32
+	stack ipStack
+	buf   []byte
+	err   error
+}
+
+func (p *tsubasaPackets) device() (ipStack, error) {
+	p.once.Do(func() {
+		stack, err := newIPStack(IPStackOption{Mode: ipStackMips}, p.local, p.mtu)
+		if err == nil {
+			if err = stack.Start(); err != nil {
+				_ = stack.Close()
+			}
+		}
+		if err != nil {
+			p.err = err
+			return
+		}
+		p.stack = stack
+		p.buf = make([]byte, 65536)
+		close(p.ready)
+	})
+	return p.stack, p.err
+}
+
+func (p *tsubasaPackets) Close() error {
+	var err error
+	p.stop.Do(func() {
+		p.once.Do(func() { p.err = net.ErrClosed })
+		if p.stack != nil {
+			err = p.stack.Close()
+		} else {
+			// An initialization failure must not spin the relay's packet reader.
+			close(p.ready)
+		}
+	})
+	return err
 }
 
 func (p *tsubasaPackets) ReadPacket() ([]byte, error) {
+	<-p.ready
+	if p.err != nil {
+		return nil, p.err
+	}
 	var sizes [1]int
-	n, err := p.Read([][]byte{p.buf}, sizes[:], 0)
+	n, err := p.stack.Read([][]byte{p.buf}, sizes[:], 0)
 	if err != nil {
 		return nil, err
 	}
@@ -152,27 +215,88 @@ func (p *tsubasaPackets) ReadPacket() ([]byte, error) {
 }
 
 func (p *tsubasaPackets) WritePacket(pkt []byte) error {
-	_, err := p.Write([][]byte{pkt}, 0)
+	select {
+	case <-p.ready:
+		if p.err != nil {
+			return p.err
+		}
+	default:
+		return nil // No local IP socket exists to receive this packet.
+	}
+	_, err := p.stack.Write([][]byte{pkt}, 0)
 	return err
 }
 
-// Start retries until canceled. Limit the first handshake, but do not attach
-// a shared session to the lifetime of the first URL test or application dial.
 func (t *Tsubasa) connect(ctx context.Context) (*tsubasaSession, error) {
-	start, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	stop := context.AfterFunc(t.ctx, cancel)
-	defer stop()
-	if err := t.gate.Acquire(start, 1); err != nil {
-		return nil, err
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		t.mu.Lock()
+		if t.ctx.Err() != nil {
+			t.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if s := t.session; s != nil {
+			t.mu.Unlock()
+			return s, nil
+		}
+		a := t.opening
+		if a == nil {
+			start, cancel := context.WithTimeout(t.ctx, 15*time.Second)
+			a = &tsubasaOpening{done: make(chan struct{}), cancel: cancel}
+			t.opening = a
+			go t.open(start, a)
+		} else if a.waiters == 0 {
+			// The last caller abandoned this attempt. Drain its wire first.
+			t.mu.Unlock()
+			select {
+			case <-a.done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		a.waiters++
+		t.mu.Unlock()
+		select {
+		case <-a.done:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return a.session, a.err
+		case <-ctx.Done():
+			t.mu.Lock()
+			if t.opening == a {
+				a.waiters--
+				if a.waiters == 0 {
+					a.cancel()
+				}
+			}
+			t.mu.Unlock()
+			return nil, ctx.Err()
+		}
 	}
-	defer t.gate.Release(1)
-	if t.ctx.Err() != nil {
-		return nil, net.ErrClosed
+}
+
+func (t *Tsubasa) open(start context.Context, a *tsubasaOpening) {
+	defer a.cancel()
+	s, err := t.handshake(start)
+	t.mu.Lock()
+	if s != nil && start.Err() != nil {
+		// No live waiters, timeout, or shutdown raced with Start.
+		t.mu.Unlock()
+		s.close()
+		s, err = nil, start.Err()
+		t.mu.Lock()
 	}
-	if t.session != nil {
-		return t.session, nil
-	}
+	t.session, t.opening = s, nil
+	a.session, a.err = s, err
+	close(a.done)
+	t.mu.Unlock()
+}
+
+func (t *Tsubasa) handshake(start context.Context) (*tsubasaSession, error) {
 	begin := time.Now()
 	server, err := resolveUDPAddr(start, "udp", t.addr, t.serverPrefer)
 	if err != nil {
@@ -187,18 +311,10 @@ func (t *Tsubasa) connect(ctx context.Context) (*tsubasaSession, error) {
 	if err := start.Err(); err != nil {
 		return nil, err
 	}
-	stack, err := newIPStack(IPStackOption{Mode: ipStackMips}, t.local, t.mtu)
-	if err != nil {
-		return nil, err
-	}
-	if err := stack.Start(); err != nil {
-		_ = stack.Close()
-		return nil, err
-	}
-	packets := &tsubasaPackets{ipStack: stack, buf: make([]byte, 65536)}
+	packets := &tsubasaPackets{ready: make(chan struct{}), local: t.local, mtu: t.mtu}
 	client := relay.NewPacketClient(packets, []*net.UDPAddr{server}, cfg, 15*time.Second)
 	run, end := context.WithCancel(t.ctx)
-	s := &tsubasaSession{stack: stack, client: client, cancel: end}
+	s := &tsubasaSession{packets: packets, client: client, cancel: end}
 	detach := context.AfterFunc(start, end)
 	handshake := time.Now()
 	err = client.Start(run)
@@ -211,7 +327,6 @@ func (t *Tsubasa) connect(ctx context.Context) (*tsubasaSession, error) {
 		}
 		return nil, fmt.Errorf("tsubasa: handshake: %w", err)
 	}
-	t.session = s
 	mode := "ip"
 	if t.streams && client.StreamsAvailable() {
 		mode = "streams"
@@ -223,16 +338,23 @@ func (t *Tsubasa) connect(ctx context.Context) (*tsubasaSession, error) {
 
 func (s *tsubasaSession) close() {
 	s.cancel()
-	_ = s.stack.Close() // unblock the packet reader before waiting for relay
+	_ = s.packets.Close() // unblock the packet reader before waiting for relay
 	s.client.Wait()
 }
 
 func (t *Tsubasa) disconnect() {
-	_ = t.gate.Acquire(context.Background(), 1)
-	defer t.gate.Release(1)
-	if t.session != nil {
-		t.session.close()
-		t.session = nil
+	t.mu.Lock()
+	s, a := t.session, t.opening
+	t.session = nil
+	if a != nil {
+		a.cancel()
+	}
+	t.mu.Unlock()
+	if a != nil {
+		<-a.done
+	}
+	if s != nil {
+		s.close()
 	}
 }
 
@@ -244,8 +366,50 @@ func (t *Tsubasa) Close() error {
 
 func (t *Tsubasa) CloseIdle() { t.idle.closeIdle() }
 
+// TsubasaPreconnector returns a warm-up function only for an opted-in node.
+// The Android VPN owns the adapter throughout the operation. Parsing profiles
+// and displaying available nodes never starts a connection.
+func TsubasaPreconnector(adapter C.ProxyAdapter) func(context.Context) {
+	if wrapped, ok := adapter.(*autoCloseProxyAdapter); ok {
+		adapter = wrapped.ProxyAdapter
+	}
+	t, ok := adapter.(*Tsubasa)
+	if !ok || !t.preconnect {
+		return nil
+	}
+	return t.prewarm
+}
+
+func (t *Tsubasa) prewarm(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	t.idle.acquire()
+	_, err := t.connect(ctx)
+	t.idle.release()
+	if ctx.Err() != nil {
+		t.CloseIdle()
+	} else if err != nil {
+		log.Debugln("[Tsubasa] preconnect failed, next request can retry")
+	}
+}
+
 // DNS dials must be resolved up front even if stream negotiation falls back to IP.
 func (t *Tsubasa) IsL3Protocol(*C.Metadata) bool { return true }
+
+// Expose the upstream stream's wait facility to sing's ReadWaiter. An idle
+// tunnel then waits without keeping a relay buffer or deadline helper alive.
+type tsubasaStreamConn struct {
+	net.Conn
+	waiter ferry.Waiter
+}
+
+func (c *tsubasaStreamConn) ReadWithBuffer(get func(int) []byte) (int, error) {
+	c.waiter.WaitRead()
+	return c.Read(get(0))
+}
+
+func (c *tsubasaStreamConn) Upstream() any { return c.Conn }
 
 // Trace only in debug mode. Opening a stream returns before the exit has
 // connected to the target. The first reply includes that work and whatever
@@ -258,6 +422,9 @@ type tsubasaTraceConn struct {
 	firstSend atomic.Int64
 	reported  atomic.Bool
 }
+
+// Preserve CloseWrite through the debug layer without skipping the counters.
+func (c *tsubasaTraceConn) Upstream() any { return c.Conn }
 
 func (c *tsubasaTraceConn) Write(p []byte) (int, error) {
 	if len(p) > 0 && c.firstSend.Load() == 0 {
@@ -315,17 +482,25 @@ func (t *Tsubasa) DialContext(ctx context.Context, m *C.Metadata) (_ C.Conn, err
 	if mode == "ip" {
 		dst := *m
 		if err = t.ResolveUDP(ctx, &dst); err == nil {
-			conn, err = s.stack.DialTCP(ctx, "tcp", netip.AddrPort{}, dst.AddrPort())
+			var stack ipStack
+			if stack, err = s.packets.device(); err == nil {
+				conn, err = stack.DialTCP(ctx, "tcp", netip.AddrPort{}, dst.AddrPort())
+			}
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
+	waiter, _ := conn.(ferry.Waiter)
 	if log.Level() == log.DEBUG {
 		now := time.Now()
 		conn = &tsubasaTraceConn{Conn: conn, mode: mode, opened: now, dial: now.Sub(start)}
 	}
-	return NewConn(t.idle.trackConn(conn), t), nil
+	conn = t.idle.trackConn(conn)
+	if waiter != nil {
+		conn = &tsubasaStreamConn{Conn: conn, waiter: waiter}
+	}
+	return NewConn(conn, t), nil
 }
 
 func (t *Tsubasa) ListenPacketContext(ctx context.Context, m *C.Metadata) (_ C.PacketConn, err error) {
@@ -345,9 +520,14 @@ func (t *Tsubasa) ListenPacketContext(ctx context.Context, m *C.Metadata) (_ C.P
 	if err != nil {
 		return nil, err
 	}
-	pc, err := s.stack.ListenUDP(ctx, "udp", netip.AddrPort{})
+	stack, err := s.packets.device()
 	if err != nil {
 		return nil, err
 	}
-	return NewPacketConn(t.idle.trackPacketConn(pc), t), nil
+	pc, err := stack.ListenUDP(ctx, "udp", netip.AddrPort{})
+	if err != nil {
+		return nil, err
+	}
+	// mipstack implements native packet deadlines even through idle tracking.
+	return newPacketConn(t.idle.trackPacketConn(pc), t, true), nil
 }
